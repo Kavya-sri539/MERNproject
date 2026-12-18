@@ -1,0 +1,162 @@
+
+const { GoogleGenAI } = require("@google/genai")
+const {z}=require("zod")
+const {zodToJsonSchema}=require("zod-to-json-schema")
+const puppeteer=require("puppeteer");
+const ai=new GoogleGenAI({
+    apiKey:process.env.GOOGLE_GENAI_API_KEY
+})
+//this schema is different from what we r saving in db, this is for validating the input to the ai service
+
+const interviewReportSchema = z.object({
+
+    matchScore: z.number(),
+
+    technicalQuestions: z.array(
+        z.object({
+            question: z.string(),
+            intention: z.string(),
+            answer: z.string()
+        })
+    ).describe("An array of objects. Each object must contain question, intention and answer."),
+
+    behaviouralQuestions: z.array(
+        z.object({
+            question: z.string(),
+            intention: z.string(),
+            answer: z.string()
+        })
+    ).describe("An array of objects. Each object must contain question, intention and answer."),
+
+    skillGaps: z.array(
+        z.object({
+            skill: z.string(),
+            severity: z.enum(["low", "medium", "high"])
+        })
+    ).describe("An array of objects containing skill and severity."),
+
+    preparationPlan: z.array(
+        z.object({
+            day: z.number(),
+            focus: z.string(),
+            tasks: z.array(z.string())
+        })
+    ).describe("An array of day-wise preparation objects."),
+    title: z.string().describe("The title of the interview report.")
+});
+const jsonSchema = z.toJSONSchema(interviewReportSchema);
+
+
+async function generateInterviewReport({resume,selfDescription,jobDescription}){
+    // Implementation for generating interview report
+    //invoke ai so it will generate output in required format
+    const prompt=`
+    Generate an INTERVIEW PREPARATION REPORT for the candidate.
+
+    Analyze the candidate's resume, self-description and job description.
+
+    Generate:
+    1. Match score between candidate skills and job requirements.
+    2. Technical interview questions with intention and suggested answers.
+    3. Behavioral interview questions with intention and suggested answers.
+    4. Skill gaps with severity (low, medium, high).
+    5. A day-wise interview preparation plan.
+
+    Resume:
+    ${resume}
+
+    Self Description:
+    ${selfDescription}
+
+    Job Description:
+    ${jobDescription}
+    `;
+    const response=await ai.models.generateContent({
+        model:"gemini-2.5-flash",
+        contents:prompt,
+        config:{
+            responseMimeType:"application/json",
+            responseJsonSchema:jsonSchema
+        }
+
+    })
+    const result = JSON.parse(response.text);
+
+    const validatedResult = interviewReportSchema.parse(result);
+
+    console.log(JSON.stringify(validatedResult, null, 2));
+
+    return validatedResult;    
+
+}
+function escapeHtml(text){
+    return text.replace(/[&<>"']/g,character=>({
+        "&":"&amp;",
+        "<":"&lt;",
+        ">":"&gt;",
+        "\"":"&quot;",
+        "'":"&#39;"
+    })[character])
+}
+
+async function generatePdfFromHtml(htmlContent,fallbackText){
+    const browser = await puppeteer.launch();
+    try{
+        const page = await browser.newPage();
+        await page.emulateMediaType("screen")
+        await page.setContent(htmlContent, {
+            waitUntil: 'networkidle2',
+        });
+        const hasVisibleText=await page.evaluate(()=>document.body.innerText.trim().length>0)
+        if(!hasVisibleText){
+            if(!fallbackText.trim()){
+                throw new Error("Generated resume HTML is empty and no resume text is available.")
+            }
+            await page.setContent(`<!doctype html><html><head><style>body{font-family:Arial,sans-serif;margin:32px}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style></head><body><h1>Resume</h1><pre>${escapeHtml(fallbackText)}</pre></body></html>`)
+        }
+        return await page.pdf({format:"A4",printBackground:true})
+    }finally{
+        await browser.close()
+    }
+    
+}
+
+async function generateResumePdf({resume,selfDescription,jobDescription}){
+    const resumePdfSchema=z.object({
+        html:z.string().describe("the HTML content of resume which can be converted to pdf using any library like puppeteer")
+    })
+    const prompt=`Generate a resume  for a candidate with following details:
+                    Resume:${resume}
+                    Self Description:${selfDescription}
+                    Job Description:${jobDescription}
+                    the format should be a JSON object with a single field "html" which contains the HTML content of resume converted to pdf using any library like puppetteer 
+                    the resume should be tailored fpr given job description and highlight candidates strength and relavant experience.the html content should be well fomatted and structures making  it easy to read
+                    the content of resume should not sound like its generated by ai and clsoe as possible as human written you can highlight the content using some colors and design overall design should be simple and professional
+                    the content should be easily parsable by ATS systems without losing important information ,it should be in 1 page ,focus on quality over quantity to get shorlisted for job,even content is short fit in full 1 page by adding suitable margins adaptively based o length of content
+                    `
+    const response=await ai.models.generateContent({
+        model:"gemini-2.5-flash",
+        contents:prompt,
+        config:{
+            responseMimeType:"application/json",
+            responseSchema:zodToJsonSchema(resumePdfSchema)
+        }
+
+    })
+    const jsonContent=JSON.parse(response.text)
+    const fallbackText=[resume,selfDescription].filter(value=>typeof value==="string"&&value.trim()).join("\n\n")
+    const pdfBuffer=await generatePdfFromHtml(jsonContent.html,fallbackText)
+    return pdfBuffer
+}   
+
+
+
+// async function invokeGeminiAi(){
+//     const response=await ai.models.generateContent({
+//         model:"gemini-2.5-flash",
+//         contents:"hello gemini explain what is an interview"
+//     })
+//     console.log(response.text)//this function in only for cheking wether ai is working or not
+// }
+// module.exports=invokeGeminiAi;
+module.exports={generateInterviewReport,generateResumePdf}
